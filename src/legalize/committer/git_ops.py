@@ -14,6 +14,7 @@ import logging
 import os
 import re
 import subprocess
+from collections import Counter
 from datetime import date as date_type
 from pathlib import Path, PurePosixPath
 
@@ -264,12 +265,16 @@ class GitRepo:
         sha = self._run(["rev-parse", "HEAD"])
         logger.info("Commit created: %s — %s", sha[:8], info.subject)
 
-        # Update in-memory idempotency cache
+        # Update in-memory idempotency cache. Both keys, or a caller reading one
+        # of them mid-run sees a repo that is missing what this run just wrote.
         if hasattr(self, "_existing_commits"):
             source_id = info.trailers.get("Source-Id", "")
             norm_id = info.trailers.get("Norm-Id", "")
             if source_id and norm_id:
                 self._existing_commits.add((source_id, norm_id))
+                self._existing_versions[
+                    (source_id, norm_id, info.trailers.get("Source-Date", ""))
+                ] += 1
         if hasattr(self, "_existing_stages"):
             self._existing_stages.add(
                 (
@@ -292,15 +297,23 @@ class GitRepo:
         got ``None`` and asked whether a pair was ``in`` it — a TypeError, caught
         by a broad ``except`` and logged as "Error recording amendment on …" once
         per law, on the path that records what an act changed.
+
+        The same pass also counts ``(Source-Id, Norm-Id, Source-Date)`` into
+        :attr:`_existing_versions`, for callers that publish one commit per
+        version of a law — see :meth:`published_versions`. Same pass, so reading
+        the date costs no extra subprocess.
         """
         self._existing_commits: set[tuple[str, str]] = set()
+        self._existing_versions: Counter[tuple[str, str, str]] = Counter()
         try:
             # Try native trailer format first (git 2.40+, much faster)
             output = self._run(
                 [
                     "log",
                     "--all",
-                    "--format=%(trailers:key=Source-Id,valueonly,separator=)%x09%(trailers:key=Norm-Id,valueonly,separator=)%x00",
+                    "--format=%(trailers:key=Source-Id,valueonly,separator=)%x09"
+                    "%(trailers:key=Norm-Id,valueonly,separator=)%x09"
+                    "%(trailers:key=Source-Date,valueonly,separator=)%x00",
                 ],
                 check=False,
             )
@@ -311,9 +324,12 @@ class GitRepo:
                 entry = entry.strip()
                 if not entry or "\t" not in entry:
                     continue
-                source_id, _, norm_id = entry.partition("\t")
+                fields = entry.split("\t")
+                source_id, norm_id = fields[0].strip(), fields[1].strip()
+                source_date = fields[2].strip() if len(fields) > 2 else ""
                 if source_id and norm_id:
-                    self._existing_commits.add((source_id.strip(), norm_id.strip()))
+                    self._existing_commits.add((source_id, norm_id))
+                    self._existing_versions[(source_id, norm_id, source_date)] += 1
 
             logger.debug("Loaded %d existing commits", len(self._existing_commits))
         except subprocess.CalledProcessError:
@@ -353,6 +369,20 @@ class GitRepo:
             return any(s == source_id for s, _ in self._existing_commits)
 
         return (source_id, norm_id) in self._existing_commits
+
+    def published_versions(self) -> Counter[tuple[str, str, str]]:
+        """Commits per ``(Source-Id, Norm-Id, Source-Date)``, counted.
+
+        The pair cannot tell a law's versions apart where each one carries the
+        law's own id, as Chile's BCN reports them; the date can. Same key as
+        :func:`legalize.pipeline._published`. A commit with no Source-Date is
+        counted under an empty date.
+
+        A copy, so a caller can consume it without disturbing the cache.
+        """
+        if not hasattr(self, "_existing_versions"):
+            self.load_existing_commits()
+        return self._existing_versions.copy()
 
     def push(self, remote: str = "origin", branch: str = "HEAD") -> None:
         """Push to the remote (defaults to current branch)."""

@@ -126,6 +126,10 @@ class NothingPublished(RuntimeError):
     """The run had errors and published nothing, so it must not exit green."""
 
 
+class UndatedHistory(RuntimeError):
+    """A law's published commits carry no Source-Date, so its versions cannot be matched."""
+
+
 class DaysDropped(RuntimeError):
     """The lookback cap dropped days that never finished, and what they held with them."""
 
@@ -1067,10 +1071,53 @@ def commit_one(config: Config, country: str, norm_id: str, dry_run: bool = False
         _validate_ie_published_history(cc.repo_path, norm, reforms) if country == "ie" else set()
     )
 
-    def published(reform) -> bool:
-        # Idempotency check: Source-Id + Norm-Id (a single Source-Id can be both its own norm AND a reform of another)
+    def keyed_by_stage(reform) -> bool:
+        return country == "es" or reform.effective_date is not None
+
+    # Where several versions of this law share one Source-Id (Chile's BCN reports
+    # every version under the law's own id), the pair cannot tell them apart, and
+    # GitRepo.commit caches each pair as it commits, so every version after the
+    # first was skipped. Those versions are matched by (Source-Id, Norm-Id,
+    # Source-Date) instead, counted: the key ``_published`` uses for the bootstrap
+    # path. A version with a Source-Id of its own keeps the pair. Decided once per
+    # version, before anything is committed, so a second look at the same version
+    # (the eu guard below) does not consume the count twice.
+    shared_ids = {
+        sid
+        for sid, n in Counter(r.norm_id for r in reforms if not keyed_by_stage(r)).items()
+        if n > 1
+    }
+    dated_done: dict[int, bool] = {}
+    if country != "ie" and shared_ids:
+        versions = repo.published_versions()
+        dated = [
+            (i, r)
+            for i, r in enumerate(reforms)
+            if not keyed_by_stage(r) and r.norm_id in shared_ids
+        ]
+        # A commit with no Source-Date matches no dated version, so this run would
+        # re-render the law over its own published text. Stop rather than guess.
+        undated = sorted({sid for sid in shared_ids if versions[(sid, metadata.identifier, "")]})
+        if undated:
+            raise UndatedHistory(
+                f"{metadata.identifier}: the repo holds commits for this law with no "
+                f"Source-Date trailer (Source-Id {', '.join(undated)}), so it cannot tell "
+                f"which of its versions are already published. Rebuild its history "
+                f"instead of committing on top: `bootstrap --fresh`, or `legalize commit` "
+                f"with --fast on an empty repo."
+            )
+        for i, r in dated:
+            key = (r.norm_id, metadata.identifier, r.date.isoformat())
+            dated_done[i] = versions[key] > 0
+            if dated_done[i]:
+                versions[key] -= 1
+
+    def published(i: int, reform) -> bool:
+        # Idempotency check (a single Source-Id can be both its own norm AND a reform of another)
         if country == "ie":
             return reform.norm_id in published_ie
+        if i in dated_done:
+            return dated_done[i]
         return repo.has_commit_with_source_id(
             reform.norm_id,
             metadata.identifier,
@@ -1084,7 +1131,7 @@ def commit_one(config: Config, country: str, norm_id: str, dry_run: bool = False
     # ponytail: eu only; es, ie and pt guard this in their own paths, and the other
     # countries have not been measured. Extend once they are.
     if country == "eu":
-        done = {reform.norm_id: published(reform) for reform in reforms}
+        done = {reform.norm_id: published(i, reform) for i, reform in enumerate(reforms)}
         newest = max((r.date for r in reforms if done[r.norm_id]), default=None)
         earlier = [r.norm_id for r in reforms if not done[r.norm_id] and newest and r.date < newest]
         if earlier:
@@ -1093,8 +1140,8 @@ def commit_one(config: Config, country: str, norm_id: str, dry_run: bool = False
                 f"newest published version ({newest}); rebuild this law before publishing"
             )
 
-    for reform in reforms:
-        if published(reform):
+    for i, reform in enumerate(reforms):
+        if published(i, reform):
             continue
 
         is_first = reform == reforms[0]
